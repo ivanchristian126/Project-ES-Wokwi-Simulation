@@ -31,6 +31,8 @@
 //                   ada "ts" = waktu kirim dari jam internet/NTP)
 // <TOPIK>/pintu  -> "TERBUKA" / "TERTUTUP" saat berubah (retained)
 // <TOPIK>/alarm  -> "ON" / "OFF" saat berubah (retained)
+// <TOPIK>/suhu_alarm -> "ON" / "OFF" saat suhu terdeteksi turun terus padahal
+//                   pintu tertutup (kemungkinan udara dingin bocor) (retained)
 // <TOPIK>/status -> "online" / "offline" (retained, offline otomatis lewat LWT)
 // =====================================================
 
@@ -46,8 +48,10 @@
 #if MODE_WOKWI
 const char* WIFI_SSID = "Wokwi-GUEST";   // WiFi virtual bawaan Wokwi, tanpa password
 const char* WIFI_PASS = "";
+#elif __has_include("wifi_rahasia.h")
+#include "wifi_rahasia.h"   // SSID & password asli; file ini tidak ikut ke GitHub (.gitignore)
 #else
-const char* WIFI_SSID = "";
+const char* WIFI_SSID = "";   // atau buat src/wifi_rahasia.h berisi WIFI_SSID & WIFI_PASS
 const char* WIFI_PASS = "";
 #endif
 
@@ -77,6 +81,29 @@ const unsigned long INTERVAL_KIRIM = 1000;
 // jadi di antara dua bacaan yang dikirim adalah nilai terakhir
 const unsigned long INTERVAL_DHT = 2000;
 
+// ---- Deteksi suhu turun terus (kemungkinan udara dingin bocor) ----
+// Sensor ada di LUAR kulkas, jadi normalnya membaca suhu ruangan (~28-30 C).
+// Kalau pintu tertutup tapi suhu di sekitarnya terus turun, kemungkinan pintu
+// tidak rapat atau karet pintu bocor (magnetic switch tetap terbaca "tertutup").
+//
+// Cara kerja: tiap INTERVAL_SAMPEL_SUHU suhu dicatat (maks. JUMLAH_SAMPEL_SUHU sampel).
+// Kalau suhu sempat naik lebih dari TOLERANSI_NAIK, hitungan diulang dari awal.
+// Dianggap "turun terus" kalau dari sampel tertua ke terbaru suhu minimal
+// MIN_LANGKAH_TURUN kali benar-benar turun dan total turunnya >= MIN_TOTAL_TURUN.
+// Peringatan selesai kalau suhu sudah naik lagi SUHU_PULIH dari titik terendahnya.
+//
+// Saat pintu terbuka suhu memang turun (udara dingin keluar), jadi deteksi hanya
+// jalan saat pintu tertutup, dan baru mulai JEDA_SETELAH_TUTUP setelah pintu ditutup.
+const unsigned long INTERVAL_SAMPEL_SUHU = 5000;  // ambil sampel tiap 5 detik
+const int   JUMLAH_SAMPEL_SUHU = 24;              // maks. 24 sampel = jendela 2 menit
+const int   MIN_SAMPEL_SUHU    = 4;               // dicek setelah minimal 4 sampel (~15 detik)
+const int   MIN_LANGKAH_TURUN  = 3;               // minimal 3 kali turun
+const float MIN_TOTAL_TURUN    = 1.0;             // total turun minimal 1.0 C
+const float TOLERANSI_NAIK     = 0.2;             // naik <= 0.2 C dianggap noise sensor
+const float SUHU_PULIH         = 1.0;             // selesai kalau naik lagi 1.0 C dari titik terendah
+const unsigned long JEDA_SETELAH_TUTUP = 30000;   // tunggu 30 detik setelah pintu ditutup
+const unsigned long INTERVAL_KEDIP_SUHU = 1000;   // LED biru kedip pelan saat suhu turun terus
+
 // Magnet didekatkan = pintu TERTUTUP -> false
 // (ganti true hanya kalau terbaca kebalik)
 const bool REED_TERBALIK = false;
@@ -103,6 +130,15 @@ unsigned long waktuCobaMqtt = 0;
 bool pintuTerbukaSebelumnya = false;
 bool alarmSebelumnya = false;
 bool wifiSebelumnya = false;
+
+// State deteksi suhu turun terus
+float sampelSuhu[JUMLAH_SAMPEL_SUHU];
+int jumlahSampelSuhu = 0;
+unsigned long waktuSampelSuhu = 0;
+unsigned long waktuPintuDitutup = 0;
+bool suhuTurun = false;       // true = sedang peringatan suhu turun terus
+float suhuTurunDari = NAN;    // suhu saat mulai turun
+float suhuTerendah = NAN;     // suhu terendah selama peringatan
 
 void setBuzzer(bool nyala) {
 #if MODE_WOKWI
@@ -153,8 +189,65 @@ void cekKoneksi() {
     kirim(TOPIK "/status", "online", true);
     kirim(TOPIK "/pintu", pintuTerbukaSebelumnya ? "TERBUKA" : "TERTUTUP", true);
     kirim(TOPIK "/alarm", alarmSebelumnya ? "ON" : "OFF", true);
+    kirim(TOPIK "/suhu_alarm", suhuTurun ? "ON" : "OFF", true);
   } else {
     Serial.printf("gagal (kode %d), coba lagi 5 detik\n", mqtt.state());
+  }
+}
+
+// Sampel yang terkumpul sudah "turun terus"?
+// (sampel yang sempat naik sudah dibuang di cekSuhuTurun, jadi tinggal hitung turunnya)
+bool trenTurunTerus() {
+  if (jumlahSampelSuhu < MIN_SAMPEL_SUHU) return false;
+  int langkahTurun = 0;
+  for (int i = 1; i < jumlahSampelSuhu; i++) {
+    if (sampelSuhu[i] - sampelSuhu[i - 1] <= -0.05) langkahTurun++;   // turun minimal 0.1 C (resolusi DHT22)
+  }
+  float totalTurun = sampelSuhu[0] - sampelSuhu[jumlahSampelSuhu - 1];
+  return langkahTurun >= MIN_LANGKAH_TURUN && totalTurun >= MIN_TOTAL_TURUN - 0.01;   // 0.01 = toleransi pembulatan float
+}
+
+void cekSuhuTurun(bool pintuTerbuka) {
+  if (isnan(suhuTerakhir)) return;
+
+  // Sedang peringatan: tunggu sampai suhu naik lagi dari titik terendahnya
+  if (suhuTurun) {
+    if (suhuTerakhir < suhuTerendah) suhuTerendah = suhuTerakhir;
+    if (suhuTerakhir >= suhuTerendah + SUHU_PULIH - 0.01) {
+      suhuTurun = false;
+      jumlahSampelSuhu = 0;
+      Serial.printf("[SUHU] Naik lagi ke %.1f C -> kembali normal\n", suhuTerakhir);
+      kirim(TOPIK "/suhu_alarm", "OFF", true);
+    }
+    return;
+  }
+
+  // Pintu terbuka / baru ditutup: suhu memang turun karena udara dingin keluar
+  if (pintuTerbuka || millis() - waktuPintuDitutup < JEDA_SETELAH_TUTUP) {
+    jumlahSampelSuhu = 0;
+    return;
+  }
+  if (millis() - waktuSampelSuhu < INTERVAL_SAMPEL_SUHU) return;
+  waktuSampelSuhu = millis();
+
+  // Suhu naik -> bukan turun terus, mulai hitung lagi dari sini
+  if (jumlahSampelSuhu > 0 && suhuTerakhir - sampelSuhu[jumlahSampelSuhu - 1] > TOLERANSI_NAIK + 0.01) {
+    jumlahSampelSuhu = 0;
+  }
+  // Jendela penuh -> buang sampel tertua
+  if (jumlahSampelSuhu == JUMLAH_SAMPEL_SUHU) {
+    for (int i = 1; i < JUMLAH_SAMPEL_SUHU; i++) sampelSuhu[i - 1] = sampelSuhu[i];
+    jumlahSampelSuhu--;
+  }
+  sampelSuhu[jumlahSampelSuhu++] = suhuTerakhir;
+
+  if (trenTurunTerus()) {
+    suhuTurun = true;
+    suhuTurunDari = sampelSuhu[0];
+    suhuTerendah = suhuTerakhir;
+    Serial.printf("[SUHU] Turun terus %.1f -> %.1f C padahal pintu tertutup -> kemungkinan udara dingin bocor\n",
+                  suhuTurunDari, suhuTerakhir);
+    kirim(TOPIK "/suhu_alarm", "ON", true);
   }
 }
 
@@ -185,6 +278,7 @@ void setup() {
 
   pintuTerbukaSebelumnya = bacaPintuTerbuka();
   if (pintuTerbukaSebelumnya) waktuPintuDibuka = millis();
+  else waktuPintuDitutup = millis();
   Serial.println(pintuTerbukaSebelumnya ? "[PINTU] awal: TERBUKA" : "[PINTU] awal: TERTUTUP");
 
   // ID unik dari MAC address, supaya tidak bentrok dengan alat lain di broker publik
@@ -219,6 +313,7 @@ void loop() {
     if (pintuTerbuka != pintuTerbukaSebelumnya) {
       pintuTerbukaSebelumnya = pintuTerbuka;
       if (pintuTerbuka) waktuPintuDibuka = millis();
+      else waktuPintuDitutup = millis();
       Serial.println(pintuTerbuka ? "[PINTU] TERBUKA" : "[PINTU] TERTUTUP");
       kirim(TOPIK "/pintu", pintuTerbuka ? "TERBUKA" : "TERTUTUP", true);
     }
@@ -238,10 +333,11 @@ void loop() {
 
   // ---------- LED & buzzer ----------
   bool fasaKedip = (millis() / INTERVAL_KEDIP) % 2 == 0;
+  bool fasaKedipPelan = (millis() / INTERVAL_KEDIP_SUHU) % 2 == 0;
   if (!pintuTerbuka) {
-    // Tertutup: semua mati
+    // Tertutup: semua mati, kecuali LED biru kedip pelan kalau suhu turun terus
     digitalWrite(LED_PIN, LOW);
-    digitalWrite(LED_BIRU, LOW);
+    digitalWrite(LED_BIRU, (suhuTurun && fasaKedipPelan) ? HIGH : LOW);
     setBuzzer(false);
   } else if (!alarm) {
     // Baru dibuka: kuning nyala terus, biru & buzzer mati
@@ -267,11 +363,14 @@ void loop() {
     }
   }
 
+  // ---------- Deteksi suhu turun terus ----------
+  cekSuhuTurun(pintuTerbuka);
+
   // ---------- Kirim data ke dashboard tiap 1 detik ----------
   if (millis() - waktuKirim >= INTERVAL_KIRIM) {
     waktuKirim = millis();
 
-    char suhuStr[12], lembapStr[12];
+    char suhuStr[12], lembapStr[12], turunDariStr[12];
     if (isnan(suhuTerakhir) || isnan(lembapTerakhir)) {
       strcpy(suhuStr, "null");
       strcpy(lembapStr, "null");
@@ -279,16 +378,19 @@ void loop() {
       snprintf(suhuStr, sizeof(suhuStr), "%.1f", suhuTerakhir);
       snprintf(lembapStr, sizeof(lembapStr), "%.1f", lembapTerakhir);
     }
+    if (suhuTurun) snprintf(turunDariStr, sizeof(turunDariStr), "%.1f", suhuTurunDari);
+    else strcpy(turunDariStr, "null");
 
     unsigned long bukaDetik = pintuTerbuka ? (millis() - waktuPintuDibuka) / 1000 : 0;
     time_t ts = time(nullptr);
     if (ts < 1700000000) ts = 0;   // jam belum sinkron dengan internet -> 0
-    char data[200];
+    char data[256];
     snprintf(data, sizeof(data),
-             "{\"suhu\":%s,\"lembap\":%s,\"pintu\":\"%s\",\"alarm\":%s,\"buka_detik\":%lu,\"uptime\":%lu,\"ts\":%lu}",
+             "{\"suhu\":%s,\"lembap\":%s,\"pintu\":\"%s\",\"alarm\":%s,\"suhu_turun\":%s,\"turun_dari\":%s,\"buka_detik\":%lu,\"uptime\":%lu,\"ts\":%lu}",
              suhuStr, lembapStr,
              pintuTerbuka ? "TERBUKA" : "TERTUTUP",
              alarm ? "true" : "false",
+             suhuTurun ? "true" : "false", turunDariStr,
              bukaDetik, millis() / 1000, (unsigned long)ts);
     kirim(TOPIK "/data", data, true);   // retained: dashboard langsung dapat data terakhir
     if (mqtt.connected()) {

@@ -6,3 +6,6 @@
 
 # Sketch tes buzzer (Arduino IDE), hanya untuk cek hardware
 tes_buzzer/
+
+# SSID & password WiFi alat asli (jangan di-push)
+src/wifi_rahasia.h

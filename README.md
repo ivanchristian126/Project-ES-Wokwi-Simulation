@@ -176,6 +176,7 @@ Untuk menghentikan simulasi, tutup tab Wokwi-nya.
 | Biarkan terbuka lebih dari **5 detik** | Peringatan: LED kuning berkedip, buzzer berbunyi bip-bip, dashboard menampilkan banner peringatan |
 | Geser slide switch ke **kiri** | Pintu **tertutup**: LED dan buzzer mati |
 | Klik sensor **DHT22** saat simulasi berjalan | Muncul slider untuk mengubah suhu dan kelembapan |
+| Pintu tertutup minimal 30 detik, lalu geser slider suhu **turun pelan-pelan** (misal 30 ke 28 °C dalam ~15 detik) | Peringatan **suhu turun terus**: Serial Monitor menulis `[SUHU] Turun terus ...`, dashboard menampilkan banner kuning. Naikkan lagi suhunya 1 °C untuk mengakhiri |
 
 Slide switch di simulasi menggantikan magnetic switch pada alat asli.
 
@@ -255,6 +256,18 @@ Untuk yang ingin tahu cara kerjanya.
 | Tertutup | Semua mati | Mati |
 | Terbuka sampai 5 detik | LED kuning menyala | Mati |
 | Terbuka lebih dari 5 detik | LED kuning + biru berkedip (peringatan) | Bunyi bip-bip, ikut kedipan LED |
+| Tertutup, tapi suhu turun terus | LED biru berkedip pelan (1 detik) | Mati |
+
+**Deteksi suhu turun terus (kemungkinan udara dingin bocor)**
+
+Sensor DHT22 dipasang di luar kulkas, jadi normalnya membaca suhu ruangan. Kalau pintu terbaca tertutup tapi suhu di sekitarnya terus turun, kemungkinan pintu tidak rapat atau karet pintunya bocor, kondisi yang tidak bisa dilihat magnetic switch.
+
+- Saat pintu tertutup, suhu dicatat tiap 5 detik (deteksi baru mulai 30 detik setelah pintu ditutup, karena saat pintu dibuka suhu memang turun).
+- Kalau suhu sempat naik lebih dari 0,2 °C, hitungan diulang dari awal.
+- Peringatan muncul kalau suhu minimal 3 kali turun dan total turunnya minimal 1 °C (dalam jendela maks. 2 menit).
+- Peringatan selesai kalau suhu naik lagi 1 °C dari titik terendahnya.
+
+Semua angka ini bisa diubah di bagian konstanta `main.cpp` (`INTERVAL_SAMPEL_SUHU`, `MIN_TOTAL_TURUN`, `JEDA_SETELAH_TUTUP`, dan seterusnya).
 
 **Pengiriman data (MQTT)**
 
@@ -262,9 +275,10 @@ ESP32 mengirim data ke broker MQTT publik HiveMQ (`broker.hivemq.com`), lalu das
 
 | Topik | Isi | Disimpan broker (retained) |
 |---|---|---|
-| `fridgeguard/kel-7/data` | JSON tiap 1 detik: `suhu`, `lembap`, `pintu`, `alarm`, `buka_detik`, `uptime`, `ts` (jam kirim dari internet/NTP) | Ya |
+| `fridgeguard/kel-7/data` | JSON tiap 1 detik: `suhu`, `lembap`, `pintu`, `alarm`, `suhu_turun`, `turun_dari`, `buka_detik`, `uptime`, `ts` (jam kirim dari internet/NTP) | Ya |
 | `fridgeguard/kel-7/pintu` | `TERBUKA` / `TERTUTUP` saat berubah | Ya |
 | `fridgeguard/kel-7/alarm` | `ON` / `OFF` saat berubah | Ya |
+| `fridgeguard/kel-7/suhu_alarm` | `ON` / `OFF` saat peringatan suhu turun terus berubah | Ya |
 | `fridgeguard/kel-7/status` | `online` / `offline` (offline otomatis kalau ESP32 terputus) | Ya |
 
 Karena semua topik disimpan broker (retained), dashboard yang baru dibuka langsung menampilkan data terakhir beserta jamnya, walaupun ESP32 sedang mati.
