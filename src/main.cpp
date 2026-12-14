@@ -58,7 +58,7 @@ const char* WIFI_PASS = "";
 // ---- MQTT ----
 const char* MQTT_HOST = "broker.hivemq.com";
 const uint16_t MQTT_PORT = 1883;
-#define TOPIK "fridgeguard/kel-7"   // harus sama persis dengan di dashboard
+#define TOPIK "fridgeguard/kel-7"   
 
 // ---- Pin ----
 #define DHT_PIN   4
@@ -77,9 +77,9 @@ const unsigned long INTERVAL_KEDIP = 250;
 // Interval kirim data ke dashboard (ms)
 const unsigned long INTERVAL_KIRIM = 1000;
 
-// Interval baca DHT22 (ms) - DHT22 tidak bisa lebih cepat dari 2 detik,
-// jadi di antara dua bacaan yang dikirim adalah nilai terakhir
-const unsigned long INTERVAL_DHT = 2000;
+// Interval baca DHT22 (ms) - dibaca tiap 1 detik supaya dashboard terus ter-update
+// (library DHT membatasi minimal 2 detik, jadi bacaannya dipaksa / force)
+const unsigned long INTERVAL_DHT = 1000;
 
 // ---- Deteksi suhu turun terus (kemungkinan udara dingin bocor) ----
 // Sensor ada di LUAR kulkas, jadi normalnya membaca suhu ruangan (~28-30 C).
@@ -351,10 +351,10 @@ void loop() {
     setBuzzer(fasaKedip);
   }
 
-  // ---------- DHT22 tiap 2 detik ----------
+  // ---------- DHT22 tiap 1 detik ----------
   if (millis() - waktuBacaDHT >= INTERVAL_DHT) {
     waktuBacaDHT = millis();
-    suhuTerakhir = dht.readTemperature();
+    suhuTerakhir = dht.readTemperature(false, true);   // force: baca baru walau belum 2 detik
     lembapTerakhir = dht.readHumidity();
     if (isnan(suhuTerakhir) || isnan(lembapTerakhir)) {
       Serial.println("[DHT22] Gagal baca! Cek kabel DATA/VCC/GND.");
